@@ -1,0 +1,5 @@
+fastapi>=0.112
+uvicorn[standard]>=0.30
+chromadb>=0.5
+openai>=1.40
+python-dateutil>=2.9

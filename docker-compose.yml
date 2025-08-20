@@ -1,0 +1,115 @@
+# docker-compose.yml
+name: siem-rag-poc
+
+services:
+  # ---------- Kafka (KRaft, single node, Confluent 8.x) ----------
+  kafka:
+    image: confluentinc/cp-kafka:8.0.0
+    container_name: kafka
+    environment:
+      # KRaft-required
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_NODE_ID: "1"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      # Listeners: internal (containers) + host access
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT"
+      KAFKA_LISTENERS: "PLAINTEXT://kafka:9092,CONTROLLER://kafka:9093,PLAINTEXT_HOST://0.0.0.0:9094"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9094"
+      # Single-node topics/transactions
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      # KRaft cluster ID (static OK for local dev). Generate with: docker run confluentinc/cp-kafka:8.0.0 /bin/kafka-storage random-uuid
+      CLUSTER_ID: "q1Sh-9_ISia_zwGINzRvyQ"
+      # Optional: reduce heap on small laptops
+      # KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+    ports:
+      - "9094:9094"   # Host clients connect to localhost:9094
+      # - "9092:9092" # (optional) expose internal port too, not needed for containers
+    healthcheck:
+      test: ["CMD", "bash", "-lc", "kafka-topics --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  # ---------- Kafka UI ----------
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    depends_on:
+      kafka:
+        condition: service_started
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+  # ---------- Log listener (Kafka -> AOAI Embeddings -> Chroma) ----------
+  log-listener:
+    build: ./app/log_listener
+    container_name: log-listener
+    depends_on:
+      kafka:
+        condition: service_started      # don’t fail fast on healthcheck timing
+    env_file: .env                      # MUST exist next to this compose
+    environment:
+      PYTHONUNBUFFERED: "1"             # unbuffered logs
+      KAFKA_BOOTSTRAP: kafka:9092
+      KAFKA_TOPIC: siem.raw
+      KAFKA_GROUP: log-listener
+      CHROMA_PATH: /data/chroma
+      CHROMA_COLLECTION: logs
+      BATCH_SIZE: "128"
+      FLUSH_SECONDS: "5"
+      # From .env:
+      # AZURE_OPENAI_ENDPOINT
+      # AZURE_OPENAI_API_KEY
+      # AZURE_OPENAI_API_VERSION
+      # AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT
+    volumes:
+      - ./chroma_data:/data/chroma
+    restart: unless-stopped
+
+  # ---------- Query API (FastAPI) ----------
+  query-api:
+    build: ./app/query_api
+    container_name: query-api
+    depends_on:
+      kafka:
+        condition: service_started
+      log-listener:
+        condition: service_started
+    env_file: .env
+    environment:
+      PYTHONUNBUFFERED: "1"
+      CHROMA_PATH: /data/chroma
+      CHROMA_COLLECTION: logs
+      # From .env:
+      # AZURE_OPENAI_ENDPOINT / _API_KEY / _API_VERSION / _CHAT_DEPLOYMENT / _EMBEDDINGS_DEPLOYMENT
+    volumes:
+      - ./chroma_data:/data/chroma
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  # ---------- Demo producer (OFF by default; enable with --profile demo) ----------
+  log-producer:
+    profiles: ["demo"]
+    build: ./app/log_producer
+    container_name: log-producer
+    depends_on:
+      kafka:
+        condition: service_started
+    environment:
+      PYTHONUNBUFFERED: "1"
+      KAFKA_BOOTSTRAP: kafka:9092
+      KAFKA_TOPIC: siem.raw
+      PRODUCE_RATE: "30"
+      PRODUCE_DURATION_SEC: "300"
+    restart: unless-stopped
