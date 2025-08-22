@@ -196,3 +196,65 @@ rm -rf ./chroma_data
 ## License
 
 PoC only — adapt for your organization’s policies and security requirements.
+
+## Development
+1) Start Kafka (KRaft) first
+```bash
+docker compose up -d --build kafka
+```
+2) Kafka healthy (should list topics, maybe empty)
+```bash
+docker exec -it kafka bash -lc 'kafka-topics --bootstrap-server localhost:9094 --list'
+```
+3) Bring up Kafka UI (optional, http://localhost:8080)
+```bash
+docker compose up -d kafka-ui
+```
+4) Start the log-listener (ingests from Kafka → AOAI embeddings → Chroma)
+```bash
+docker compose up -d --build log-listener
+```
+5) Start the query API
+```bash
+docker compose up -d --build query-api
+```
+
+```bash
+docker logs -f log-listener
+```
+
+```bash
+curl -G 'http://localhost:8000/ask' \
+  --data-urlencode 'q=noteworthy incidents in the last 2 days' \
+  --data-urlencode 'since_hours=48' \
+  --data-urlencode 'k=8'
+```
+
+```bash
+docker compose up -d --build log-producer
+```
+
+```bash
+docker compose stop log-producer
+```
+
+
+
+998) All up
+```bash
+docker compose up -d --build
+```
+
+999) Cleanup
+```bash
+docker compose down -v --remove-orphans --rmi local
+rm -rf ./chroma_data
+docker system prune -af --volumes
+```
+
+
+```bash
+docker exec -it kafka bash -lc 'kafka-console-producer --bootstrap-server localhost:9094 --topic siem.raw'
+# paste one line, then Ctrl+C:
+# {"@timestamp":"2025-08-20T12:23:00Z","host":"web-01","source":"auth","severity":"high","user":"alice","ip":"203.0.113.5","message":"multiple failed logins","env":"prod"}
+```

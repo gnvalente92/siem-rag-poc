@@ -1,3 +1,4 @@
+# app/query_api/main.py
 import os
 import time
 import logging
@@ -18,14 +19,14 @@ log = logging.getLogger("query-api")
 CHROMA_PATH = os.getenv("CHROMA_PATH", "/data/chroma")
 COLLECTION  = os.getenv("CHROMA_COLLECTION", "logs")
 
-API_VERSION = os.getenv("AZURE_OPENAI_API_VERSION", "2024-10-21")
+API_VERSION   = os.getenv("AZURE_OPENAI_API_VERSION", "2024-10-21")
 AOAI_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT")
-AOAI_KEY = os.getenv("AZURE_OPENAI_API_KEY")
-EMBED_DEPLOYMENT = os.getenv("AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT", "text-embedding-3-large")
-CHAT_DEPLOYMENT  = os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT", "gpt-4o-mini-chat")
+AOAI_KEY      = os.getenv("AZURE_OPENAI_API_KEY")
+EMBED_MODEL   = os.getenv("AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT", "text-embedding-3-large")
+CHAT_MODEL    = os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT", "gpt-4o-mini-chat")
 
 if not AOAI_ENDPOINT or not AOAI_KEY:
-    log.error("Missing required Azure OpenAI envs: AZURE_OPENAI_ENDPOINT or AZURE_OPENAI_API_KEY")
+    log.error("Missing Azure OpenAI envs: AZURE_OPENAI_ENDPOINT or AZURE_OPENAI_API_KEY")
 
 # ---------- clients ----------
 try:
@@ -49,7 +50,7 @@ class AskRequest(BaseModel):
     severity: Optional[str] = None
 
 # ---------- helpers ----------
-def _where_filter(since_hours: int, env: Optional[str], severity: Optional[str]) -> Dict[str, Any]:
+def where_filter(since_hours: int, env: Optional[str], severity: Optional[str]) -> Dict[str, Any]:
     ts_min = int(time.time()) - max(1, since_hours) * 3600
     where: Dict[str, Any] = {"ts": {"$gte": ts_min}}
     if env:
@@ -58,17 +59,17 @@ def _where_filter(since_hours: int, env: Optional[str], severity: Optional[str])
         where["severity"] = severity
     return where
 
-def _embed(text: str) -> Optional[List[float]]:
+def embed(text: str) -> Optional[List[float]]:
     if aoai is None:
         log.warning("Embeddings skipped: Azure client not initialized.")
         return None
     try:
-        return aoai.embeddings.create(model=EMBED_DEPLOYMENT, input=[text]).data[0].embedding
+        return aoai.embeddings.create(model=EMBED_MODEL, input=[text]).data[0].embedding
     except Exception as e:
         log.exception("Embeddings call failed: %s", e)
         return None
 
-def _ann_query(q_emb: List[float], where: Dict[str, Any], k: int) -> Tuple[List[str], List[Dict[str, Any]]]:
+def ann_query(q_emb: List[float], where: Dict[str, Any], k: int) -> Tuple[List[str], List[Dict[str, Any]]]:
     res = coll.query(
         query_embeddings=[q_emb],
         n_results=max(k, 16),
@@ -79,8 +80,7 @@ def _ann_query(q_emb: List[float], where: Dict[str, Any], k: int) -> Tuple[List[
     metas = (res.get("metadatas") or [[]])[0][:k]
     return docs, metas
 
-def _scan_query(where: Dict[str, Any], k: int) -> Tuple[List[str], List[Dict[str, Any]]]:
-    # Fallback: metadata-filtered scan (newest first if 'ts' present)
+def scan_query(where: Dict[str, Any], k: int) -> Tuple[List[str], List[Dict[str, Any]]]:
     got = coll.get(where=where, include=["documents", "metadatas", "ids"], limit=1000)
     docs: List[str] = got.get("documents") or []
     metas: List[Dict[str, Any]] = got.get("metadatas") or []
@@ -94,22 +94,28 @@ def _scan_query(where: Dict[str, Any], k: int) -> Tuple[List[str], List[Dict[str
     return docs, metas
 
 def query_chroma(q: str, since_hours: int, k: int, env: Optional[str], severity: Optional[str]) -> Tuple[List[str], List[Dict[str, Any]]]:
-    where = _where_filter(since_hours, env, severity)
+    where = where_filter(since_hours, env, severity)
 
-    # Try ANN path first (needs embeddings)
-    q_emb = _embed(q)
+    q_emb = embed(q)
     if q_emb:
-        try:
-            return _ann_query(q_emb, where, k)
-        except (cerrors.InternalError, cerrors.InvalidDimensionException, RuntimeError) as e:
-            log.warning("Chroma ANN query failed (%s). Falling back to scan.", e, exc_info=True)
-        except Exception as e:
-            log.exception("Unexpected error during ANN query: %s", e)
+        for attempt in range(3):
+            try:
+                return ann_query(q_emb, where, k)
+            except (cerrors.InternalError, cerrors.InvalidDimensionException, RuntimeError) as e:
+                log.warning("ANN query failed (attempt %d/3): %s", attempt + 1, e, exc_info=True)
+                time.sleep(0.2 * (attempt + 1))
+            except Exception as e:
+                log.exception("Unexpected ANN error: %s", e)
+                break
 
-    # Fallback scan
-    return _scan_query(where, k)
+    # fallback
+    try:
+        return scan_query(where, k)
+    except Exception as e:
+        log.exception("Fallback scan failed: %s", e)
+        return [], []
 
-def build_context_and_sources(docs: List[str], metas: List[Dict[str, Any]]) -> Tuple[str, Dict[str, str]]:
+def build_context_and_sources(docs: List[str], metas: List[Dict[str, Any]]):
     tag_map: Dict[str, str] = {}
     labeled: List[str] = []
     for i, (doc, m) in enumerate(zip(docs, metas), start=1):
@@ -132,7 +138,6 @@ def health():
 @app.get("/stats")
 def stats():
     try:
-        # newer chroma may have .count(); fall back if not
         n = coll.count()  # type: ignore[attr-defined]
         return {"count": n}
     except Exception:
@@ -153,8 +158,8 @@ def ask_get(
 
     context, tag_map = build_context_and_sources(docs, metas)
 
-    # If chat model isn't set or client init failed, return fallback markdown.
-    if aoai is None or not CHAT_DEPLOYMENT:
+    # If chat not configured, return fallback
+    if aoai is None or not CHAT_MODEL:
         md = fallback_markdown(q, docs, tag_map)
         sources_lines = ["\n## Sources"] + [f"- {tag} {desc}" for tag, desc in tag_map.items()]
         return {"markdown": md + "\n" + "\n".join(sources_lines)}
@@ -171,8 +176,8 @@ def ask_get(
 
     try:
         chat = aoai.chat.completions.create(
-            model=CHAT_DEPLOYMENT,
-            messages=[{"role":"system","content":system},{"role":"user","content":prompt}],
+            model=CHAT_MODEL,
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
             temperature=0.1,
             max_tokens=600,
         )

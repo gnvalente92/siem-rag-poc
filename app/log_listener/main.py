@@ -1,49 +1,27 @@
-import os, json, time, hashlib, traceback, socket, sys
+# app/log_listener/main.py
+import os
+import json
+import time
+import hashlib
+import traceback
 from datetime import datetime
 from dateutil import parser as dtp
+
 from kafka import KafkaConsumer
-from kafka.admin import KafkaAdminClient
 import chromadb
 from openai import AzureOpenAI
 
-# -------- Helpers --------
-def mask(s: str, front=4, back=3):
-    if not s: return ""
-    if len(s) <= front + back: return "*" * len(s)
-    return s[:front] + "*" * (len(s) - front - back) + s[-back:]
-
-def log(*args):  # timestamped print
+# ---------- tiny logger ----------
+def log(*args):
     print(datetime.utcnow().isoformat(), "-", *args, flush=True)
 
-def require_env(name):
+def require_env(name: str) -> str:
     v = os.getenv(name)
     if not v:
         raise RuntimeError(f"Missing env: {name}")
     return v
 
-def dump_env():
-    log("Environment (masked):")
-    for k in [
-        "KAFKA_BOOTSTRAP","KAFKA_TOPIC","KAFKA_GROUP",
-        "CHROMA_PATH","CHROMA_COLLECTION",
-        "AZURE_OPENAI_ENDPOINT","AZURE_OPENAI_API_VERSION",
-        "AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT",
-        "AZURE_OPENAI_CHAT_DEPLOYMENT"
-    ]:
-        v = os.getenv(k)
-        if k == "AZURE_OPENAI_API_KEY":
-            continue
-        log(f"  {k}=", v)
-    key = os.getenv("AZURE_OPENAI_API_KEY")
-    if key:
-        log("  AZURE_OPENAI_API_KEY=", mask(key))
-
-def resolve_dns(host):
-    try:
-        return socket.gethostbyname_ex(host)
-    except Exception as e:
-        return f"DNS error: {e}"
-
+# ---------- helpers ----------
 def to_epoch(ts: str) -> int:
     try:
         return int(dtp.parse(ts).timestamp())
@@ -53,190 +31,146 @@ def to_epoch(ts: str) -> int:
 def semantic_text(evt: dict) -> str:
     ts = evt.get("@timestamp")
     return (
-        f"[{evt.get('severity','unknown').upper()}] "
+        f"[{(evt.get('severity') or 'unknown').upper()}] "
         f"{evt.get('source','?')} on {evt.get('host','?')} at {ts}: "
         f"{evt.get('message','(no message)')} "
         f"(user={evt.get('user','-')}, ip={evt.get('ip','-')})"
     )
 
-def event_id(evt: dict) -> str:
-    h = hashlib.sha1(json.dumps(evt, sort_keys=True).encode("utf-8")).hexdigest()
-    return h
+# ---------- config ----------
+CHROMA_PATH = require_env("CHROMA_PATH")            # e.g., /data/chroma
+COLLECTION  = require_env("CHROMA_COLLECTION")      # e.g., logs
 
-# -------- Preflight checks --------
-def check_aoai():
-    endpoint = require_env("AZURE_OPENAI_ENDPOINT")
-    api_key = require_env("AZURE_OPENAI_API_KEY")
-    api_ver = os.getenv("AZURE_OPENAI_API_VERSION","2024-10-21")
-    emb_model = require_env("AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT")
+BOOTSTRAP = require_env("KAFKA_BOOTSTRAP")          # kafka:9092
+TOPIC     = require_env("KAFKA_TOPIC")              # siem.raw
+GROUP     = os.getenv("KAFKA_GROUP", "log-listener")
 
-    host = endpoint.split("://",1)[-1].split("/",1)[0]
-    log("AOAI endpoint:", endpoint, "| DNS:", resolve_dns(host))
-    client = AzureOpenAI(api_key=api_key, azure_endpoint=endpoint, api_version=api_ver)
+API_VERSION   = os.getenv("AZURE_OPENAI_API_VERSION", "2024-10-21")
+AOAI_ENDPOINT = require_env("AZURE_OPENAI_ENDPOINT")
+AOAI_KEY      = require_env("AZURE_OPENAI_API_KEY")
+EMBED_MODEL   = require_env("AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT")
 
+BATCH_SIZE    = int(os.getenv("BATCH_SIZE", "128"))
+FLUSH_SECONDS = int(os.getenv("FLUSH_SECONDS", "5"))
+
+# ---------- clients with simple retry ----------
+aoai = None
+for attempt in range(1, 11):
     try:
-        resp = client.embeddings.create(model=emb_model, input=["healthcheck"])
-        dim = len(resp.data[0].embedding)
-        log(f"AOAI embeddings OK (dim={dim})")
-        return client
+        aoai = AzureOpenAI(api_key=AOAI_KEY, azure_endpoint=AOAI_ENDPOINT, api_version=API_VERSION)
+        # quick health probe
+        _dim = len(aoai.embeddings.create(model=EMBED_MODEL, input=["ok"]).data[0].embedding)
+        log(f"Azure OpenAI embeddings OK (dim={_dim})")
+        break
     except Exception as e:
-        log("AOAI embeddings FAILED:", e)
-        log(traceback.format_exc())
-        raise
+        log(f"AOAI init failed (try {attempt}/10): {e}")
+        time.sleep(2)
+if aoai is None:
+    log("AOAI init failed after retries; sleeping to keep logs visible.")
+    while True:
+        time.sleep(60)
 
-def check_kafka():
-    bootstrap = require_env("KAFKA_BOOTSTRAP")
-    topic = require_env("KAFKA_TOPIC")
-    log("Kafka bootstrap:", bootstrap)
-    try:
-        admin = KafkaAdminClient(bootstrap_servers=bootstrap, request_timeout_ms=5000)
-        topics = sorted(admin.list_topics())
-        log(f"Kafka admin OK, topics={topics[:10]}{'...' if len(topics)>10 else ''}")
-    except Exception as e:
-        log("Kafka admin FAILED:", e)
-        log(traceback.format_exc())
-        raise
-
-    # Consumer quick connect
+consumer = None
+for attempt in range(1, 21):
     try:
         consumer = KafkaConsumer(
-            topic,
-            bootstrap_servers=bootstrap,
-            group_id=os.getenv("KAFKA_GROUP","log-listener"),
+            TOPIC,
+            bootstrap_servers=BOOTSTRAP,
+            group_id=GROUP,
             enable_auto_commit=True,
             auto_offset_reset="earliest",
             value_deserializer=lambda m: json.loads(m.decode("utf-8")),
-            consumer_timeout_ms=2000,  # let it timeout so we can continue
+            consumer_timeout_ms=1000,  # non-blocking loop
         )
-        log("Kafka consumer OK (connected).")
-        consumer.close()
+        log("Kafka consumer connected.")
+        break
     except Exception as e:
-        log("Kafka consumer FAILED:", e)
+        log(f"Kafka connect failed (try {attempt}/20): {e}")
+        time.sleep(2)
+if consumer is None:
+    log("Kafka connect failed after retries; sleeping to keep logs visible.")
+    while True:
+        time.sleep(60)
+
+chroma = chromadb.PersistentClient(path=CHROMA_PATH)
+coll = chroma.get_or_create_collection(name=COLLECTION)
+
+# ---------- buffers ----------
+buf_docs, buf_metas, buf_ids = [], [], []
+last_flush = time.time()
+
+def flush():
+    global buf_docs, buf_metas, buf_ids, last_flush
+    if not buf_docs:
+        return
+
+    # dedupe within batch by id (defensive)
+    unique = {}
+    for _id, doc, meta in zip(buf_ids, buf_docs, buf_metas):
+        if _id not in unique:
+            unique[_id] = (doc, meta)
+    if len(unique) < len(buf_ids):
+        log(f"Deduped {len(buf_ids) - len(unique)} duplicate IDs in batch")
+
+    ids   = list(unique.keys())
+    docs  = [v[0] for v in unique.values()]
+    metas = [v[1] for v in unique.values()]
+
+    try:
+        emb = aoai.embeddings.create(model=EMBED_MODEL, input=docs)
+        vecs = [d.embedding for d in emb.data]
+        coll.upsert(ids=ids, embeddings=vecs, documents=docs, metadatas=metas)
+        # tiny yield to reduce read/write race windows
+        time.sleep(0.1)
+        log(f"Upserted {len(ids)} log vectors.")
+    except Exception as e:
+        log("Embedding/upsert error:", e)
         log(traceback.format_exc())
-        raise
-
-def preflight():
-    dump_env()
-    check_kafka()
-    client = check_aoai()
-    return client
-
-# -------- Main run loop --------
-def run():
-    log("Log listener starting…")
-    client = None
-
-    # Retry AOAI init
-    for attempt in range(1, 11):
-        try:
-            client = check_aoai()
-            break
-        except Exception:
-            log(f"AOAI init retry {attempt}/10 in 3s…")
-            time.sleep(3)
-    if client is None:
-        log("AOAI init failed after retries. Sleeping to avoid crash loop.")
-        while True: time.sleep(60)
-
-    # Retry Kafka connect
-    bootstrap = require_env("KAFKA_BOOTSTRAP")
-    topic = require_env("KAFKA_TOPIC")
-    group = os.getenv("KAFKA_GROUP","log-listener")
-    for attempt in range(1, 21):
-        try:
-            consumer = KafkaConsumer(
-                topic,
-                bootstrap_servers=bootstrap,
-                group_id=group,
-                enable_auto_commit=True,
-                auto_offset_reset="earliest",
-                value_deserializer=lambda m: json.loads(m.decode("utf-8")),
-                consumer_timeout_ms=1000,
-            )
-            log("Kafka consumer connected.")
-            break
-        except Exception as e:
-            log(f"Kafka connect failed (try {attempt}/20):", e)
-            time.sleep(3)
-    else:
-        log("Kafka connect failed after retries. Sleeping to avoid crash loop.")
-        while True: time.sleep(60)
-
-    chroma_path = require_env("CHROMA_PATH")
-    collection = require_env("CHROMA_COLLECTION")
-    chroma = chromadb.PersistentClient(path=chroma_path)
-    coll = chroma.get_or_create_collection(name=collection)
-
-    batch_size = int(os.getenv("BATCH_SIZE","128"))
-    flush_seconds = int(os.getenv("FLUSH_SECONDS","5"))
 
     buf_docs, buf_metas, buf_ids = [], [], []
     last_flush = time.time()
 
-    def flush():
-        nonlocal buf_docs, buf_metas, buf_ids, last_flush
-        if not buf_docs: return
-        try:
-            emb = client.embeddings.create(model=require_env("AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT"), input=buf_docs)
-            vecs = [d.embedding for d in emb.data]
-            coll.upsert(ids=buf_ids, embeddings=vecs, documents=buf_docs, metadatas=buf_metas)
-            log(f"Upserted {len(buf_docs)} log vectors.")
-        except Exception as e:
-            log("Embedding/upsert error:", e)
-            log(traceback.format_exc())
-        buf_docs, buf_metas, buf_ids = [], [], []
-        last_flush = time.time()
-
-    log("Log listener started; batching records for embedding...")
-    while True:
-        try:
-            # poll for up to 1s
-            msg = next(consumer, None)
-            if msg is None:
-                # periodic flush
-                if (time.time() - last_flush) >= flush_seconds:
-                    flush()
-                continue
-
-            evt = msg.value if isinstance(msg.value, dict) else {}
-            ts = evt.get("@timestamp")
-            ts_epoch = to_epoch(ts) if ts else int(time.time())
-            text = semantic_text(evt)
-            eid  = event_id(evt)
-            meta = {
-                "ts": ts_epoch,
-                "day": datetime.utcfromtimestamp(ts_epoch).strftime("%Y-%m-%d"),
-                "source": evt.get("source"),
-                "severity": evt.get("severity"),
-                "host": evt.get("host"),
-                "env": evt.get("env","prod"),
-                "event_id": eid,
-            }
-            buf_docs.append(text); buf_metas.append(meta); buf_ids.append(eid)
-
-            if len(buf_docs) >= batch_size or (time.time() - last_flush) >= flush_seconds:
-                flush()
-
-        except Exception as e:
-            log("Main loop error:", e)
-            log(traceback.format_exc())
-            time.sleep(2)  # backoff but keep container alive
-
-if __name__ == "__main__":
-    # Optional diagnostics mode: run preflight and keep container alive
-    if os.getenv("DIAGNOSTICS") == "1":
-        try:
-            preflight()
-            log("Diagnostics OK. Sleeping (DIAGNOSTICS=1) …")
-        except Exception:
-            log("Diagnostics FAILED. See errors above. Sleeping to keep logs visible …")
-        while True: time.sleep(3600)
-
-    # Normal mode
+log("Log listener started; batching records for embedding...")
+while True:
     try:
-        run()
+        msg = next(consumer, None)
+        if msg is None:
+            # periodic flush
+            if (time.time() - last_flush) >= FLUSH_SECONDS:
+                flush()
+            continue
+
+        evt = msg.value if isinstance(msg.value, dict) else {}
+        ts = evt.get("@timestamp")
+        ts_epoch = to_epoch(ts) if ts else int(time.time())
+
+        text = semantic_text(evt)
+
+        # GUARANTEED-UNIQUE ID per record
+        eid = f"{msg.topic}:{msg.partition}:{msg.offset}"
+
+        # Optional stable fingerprint (for grouping) - keep in metadata
+        fingerprint = hashlib.sha1(json.dumps(evt, sort_keys=True).encode("utf-8")).hexdigest()
+
+        meta = {
+            "ts": ts_epoch,
+            "day": datetime.utcfromtimestamp(ts_epoch).strftime("%Y-%m-%d"),
+            "source": evt.get("source"),
+            "severity": evt.get("severity"),
+            "host": evt.get("host"),
+            "env": evt.get("env", "prod"),
+            "event_id": eid,
+            "fingerprint": fingerprint,
+        }
+
+        buf_docs.append(text)
+        buf_metas.append(meta)
+        buf_ids.append(eid)
+
+        if len(buf_docs) >= BATCH_SIZE or (time.time() - last_flush) >= FLUSH_SECONDS:
+            flush()
+
     except Exception as e:
-        log("Fatal error:", e)
+        log("Main loop error:", e)
         log(traceback.format_exc())
-        # Don't exit; avoid crash loop so logs stay visible
-        while True: time.sleep(3600)
+        time.sleep(1)
