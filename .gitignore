@@ -140,3 +140,4 @@ cython_debug/
 chroma_data/
 .DS_Store
 answer.md
+reports/*

@@ -200,23 +200,16 @@ PoC only — adapt for your organization’s policies and security requirements.
 ## Development
 1) Start Kafka (KRaft) first
 ```bash
-docker compose up -d --build kafka
+docker compose up -d --build kafka kafka-ui
 ```
-2) Kafka healthy (should list topics, maybe empty)
+2) Kafka healthy (should list topics, maybe empty, http://localhost:8080)
 ```bash
 docker exec -it kafka bash -lc 'kafka-topics --bootstrap-server localhost:9094 --list'
 ```
-3) Bring up Kafka UI (optional, http://localhost:8080)
-```bash
-docker compose up -d kafka-ui
-```
+
 4) Start the log-listener (ingests from Kafka → AOAI embeddings → Chroma)
 ```bash
-docker compose up -d --build log-listener
-```
-5) Start the query API
-```bash
-docker compose up -d --build query-api
+docker compose up -d --build log-listener query-api
 ```
 
 ```bash
@@ -256,5 +249,5 @@ docker system prune -af --volumes
 ```bash
 docker exec -it kafka bash -lc 'kafka-console-producer --bootstrap-server localhost:9094 --topic siem.raw'
 # paste one line, then Ctrl+C:
-# {"@timestamp":"2025-08-20T12:23:00Z","host":"web-01","source":"auth","severity":"high","user":"alice","ip":"203.0.113.5","message":"multiple failed logins","env":"prod"}
+# {"@timestamp":"2025-08-24T12:23:00Z","host":"web-01","source":"auth","severity":"high","user":"alice","ip":"203.0.113.5","message":"multiple failed logins","env":"prod"}
 ```
