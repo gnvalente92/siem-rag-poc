@@ -4,7 +4,7 @@ from dateutil.tz import gettz
 from kafka import KafkaProducer
 
 BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "kafka:9092")
-TOPIC = os.getenv("KAFKA_TOPIC", "siem.raw")
+TOPIC = os.getenv("KAFKA_TOPIC", "siem-raw")
 RATE = int(os.getenv("PRODUCE_RATE", "20"))                 # events/sec
 DUR  = int(os.getenv("PRODUCE_DURATION_SEC", "0"))          # 0 = run forever
 TZ   = gettz(os.getenv("TZ", "UTC"))

@@ -42,7 +42,7 @@ CHROMA_PATH = require_env("CHROMA_PATH")            # e.g., /data/chroma
 COLLECTION  = require_env("CHROMA_COLLECTION")      # e.g., logs
 
 BOOTSTRAP = require_env("KAFKA_BOOTSTRAP")          # kafka:9092
-TOPIC     = require_env("KAFKA_TOPIC")              # siem.raw
+TOPIC     = require_env("KAFKA_TOPIC")              # siem-raw
 GROUP     = os.getenv("KAFKA_GROUP", "log-listener")
 
 API_VERSION   = os.getenv("AZURE_OPENAI_API_VERSION", "2024-10-21")

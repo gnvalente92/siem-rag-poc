@@ -61,7 +61,7 @@ services:
     environment:
       PYTHONUNBUFFERED: "1"             # unbuffered logs
       KAFKA_BOOTSTRAP: kafka:9092
-      KAFKA_TOPIC: siem.raw
+      KAFKA_TOPIC: siem-raw
       KAFKA_GROUP: log-listener
       CHROMA_PATH: /data/chroma
       CHROMA_COLLECTION: logs
@@ -109,7 +109,7 @@ services:
     environment:
       PYTHONUNBUFFERED: "1"
       KAFKA_BOOTSTRAP: kafka:9092
-      KAFKA_TOPIC: siem.raw
+      KAFKA_TOPIC: siem-raw
       PRODUCE_RATE: "30"
       PRODUCE_DURATION_SEC: "300"
     restart: unless-stopped
